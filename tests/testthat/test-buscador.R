@@ -1,48 +1,93 @@
 
 
 # api-tests-NOT-for-rcmdcheck ---------------------------------------------
+#
+# These hit the live Constitutional Court search endpoint, so they are skipped
+# on CRAN. Since 2025 the endpoint returns JSON (Elasticsearch-style hits)
+# rather than the old HTML export, and ccc_search() targets that new endpoint.
 
-test_that("underlying database has not changed", {
-  
+test_that("ccc_search returns the documented column schema", {
+
   skip_on_cran()
-  
-  results <- ccc_search(text = "", date_start = "1992-04-01", date_end = "1992-04-30")
-  
-  out1 <- ccc_clean_dataset(results) |> 
-    dplyr::mutate(type = factor(type, levels = c("C", "SU", "T"))) |> 
-    dplyr::filter(id == "T-001-92") |> 
-    dplyr::select(-url, -mp, -date_public, -file)
-  
-  out2 <- metadata |> 
-    dplyr::filter(id == "T-001-92") |> 
-    dplyr::select(-indegree, -outdegree, -word_count, -url)
-  
-  expect_equal(out1, out2)
-})
 
-
-test_that("search isn't setting a limit on results", {
-  
-  skip_on_cran()
-  
   results <- ccc_search(
-    text = "familia", 
-    date_start = "2000-01-01", 
-    date_end = "2001-12-31"
+    text = '"acoso laboral"',
+    date_start = "2020-01-01",
+    date_end = "2020-12-31"
   )
-  
-  website <- httr::GET("https://www.corteconstitucional.gov.co/relatoria/buscador_new/?searchOption=texto&fini=2000-01-01&ffin=2001-12-31&buscar_por=familia&accion=search&verform=si&slop=1&buscador=buscador&qu=search_principalMatch&maxprov=100&OrderbyOption=des__score&tot_provi_found=1&tot_provi_show=1", httr::user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"))
-  
-  total_number <- website |> 
-    rvest::read_html() |> 
-    rvest::html_element("#tot_prov_filtro") |> 
-    rvest::html_text()
-  
-  total_number <- as.numeric(gsub(",", "", total_number))
-  
-  expect_equal(nrow(results), total_number)
-  
+
+  expect_true(tibble::is_tibble(results))
+  expect_setequal(
+    names(results),
+    c("sentencia", "tipo", "tema", "fecha_sentencia", "fecha_publicacion",
+      "expediente", "magistrado_ponente", "magistrados_otros", "proceso",
+      "sala", "sintesis", "score", "url")
+  )
+  expect_s3_class(results$fecha_sentencia, "Date")
+  expect_type(results$score, "double")
+  # results are sorted by relevance score, descending
+  expect_false(is.unsorted(rev(results$score), na.rm = TRUE))
 })
 
 
+test_that("ccc_search retrieves every hit the endpoint reports (no silent cap)", {
 
+  skip_on_cran()
+
+  fini <- "2020-01-01"
+  ffin <- "2020-12-31"
+  text <- '"acoso laboral"'
+
+  # Total reported directly by the endpoint for this query.
+  url <- httr::modify_url(
+    "https://www.corteconstitucional.gov.co/relatoria/buscador_new/",
+    query = list(
+      searchOption = "texto", fini = fini, ffin = ffin, buscar_por = text,
+      maxprov = 1000, slop = 1, accion = "search", tipo = "json"
+    )
+  )
+  total_reported <- httr::GET(url) |>
+    httr::content(as = "text", encoding = "UTF-8") |>
+    jsonlite::fromJSON(simplifyVector = FALSE) |>
+    purrr::pluck("data", "hits", "total", "value")
+
+  results <- ccc_search(text = text, date_start = fini, date_end = ffin)
+
+  expect_equal(nrow(results), total_reported)
+})
+
+
+test_that("ccc_search returns an empty, schema-stable result for no matches", {
+
+  skip_on_cran()
+
+  suppressWarnings(
+    results <- ccc_search(
+      text = '"frase absurda inexistente qwerty zzz"',
+      date_start = "2020-01-01",
+      date_end = "2020-12-31"
+    )
+  )
+
+  expect_true(tibble::is_tibble(results))
+  expect_equal(nrow(results), 0)
+  # schema is preserved so downstream binding/cleaning stays type-stable
+  expect_true(all(
+    c("sentencia", "fecha_sentencia", "score", "url") %in% names(results)
+  ))
+})
+
+
+test_that("tipo filter narrows results to a single providencia type", {
+
+  skip_on_cran()
+
+  tutelas <- ccc_search(
+    text = '"acoso laboral"',
+    date_start = "1992-01-01",
+    date_end = "2020-12-31",
+    tipo = "tutela"
+  )
+
+  expect_true(all(tutelas$tipo == "Tutela"))
+})

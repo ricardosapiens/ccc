@@ -1,13 +1,44 @@
+# Internal: an empty result with the exact column schema of a successful
+# ccc_search() call, so that no-result queries stay type-stable for downstream
+# code (ccc_clean_dataset(), rbind/bind_rows in batch loops, etc.).
+empty_search_result <- function() {
+  tibble::tibble(
+    sentencia = character(),
+    tipo = character(),
+    tema = character(),
+    fecha_sentencia = as.Date(character()),
+    fecha_publicacion = as.Date(character()),
+    expediente = character(),
+    magistrado_ponente = character(),
+    magistrados_otros = character(),
+    proceso = character(),
+    sala = character(),
+    sintesis = character(),
+    score = numeric(),
+    url = character()
+  )
+}
+
 #' Buscador de Sentencias
 #'
-#' @param text a text query
+#' Queries the Constitutional Court's jurisprudence search tool
+#' (buscador de jurisprudencia). Note: the Court relaunched this tool in
+#' 2025 on a new Elasticsearch-backed JSON endpoint; this function targets
+#' that new endpoint (the old `result_export_excel.php` endpoint used in
+#' earlier versions of this package no longer exists).
+#'
+#' @param text a text query. Use double quotes for exact phrases, e.g.
+#'   '"acoso laboral"'
 #' @param date_start yyyy/mm/dd
 #' @param date_end yyyy/mm/dd
+#' @param maxprov maximum number of providencias to retrieve (default 1000)
+#' @param tipo optional, one of "tutela", "auto", "constitucionalidad" or
+#'   "union" to filter by type of providencia. Defaults to NULL (no filter).
 #'
-#' @return a data frame
+#' @return a data frame, sorted by relevance score (descending)
 #' @export
 #'
-ccc_search <- function(text, date_start, date_end) {
+ccc_search <- function(text, date_start, date_end, maxprov = 1000, tipo = NULL) {
   date_start <- as.Date(date_start)
   date_end <- as.Date(date_end)
 
@@ -17,64 +48,95 @@ ccc_search <- function(text, date_start, date_end) {
   if (date_end > Sys.Date()) {
     stop("date_end must be lower than ", Sys.Date(), call. = FALSE)
   }
-  
+
   user_agent <- "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 
+  query <- list(
+    searchOption = "texto",
+    fini = as.character(date_start),
+    ffin = as.character(date_end),
+    buscar_por = text,
+    maxprov = maxprov,
+    slop = 1,
+    accion = "search",
+    tipo = "json"
+  )
+
+  if (!is.null(tipo)) {
+    tipo <- match.arg(tipo, c("tutela", "auto", "constitucionalidad", "union"))
+    query[["aggs_prov_tipo[]"]] <- paste0("prov_tipo|", tipo)
+  }
+
   output <- httr::RETRY(
-    verb = "POST",
-    url = "https://www.corteconstitucional.gov.co/relatoria/buscador_new/views/search/result_export_excel.php",
-    body = list(
-      "searchOption" = "texto",
-      "fini" = as.character(date_start),
-      "ffin" = as.character(date_end),
-      "buscar_por" = text,
-      "datos_exportar[]" = "_score",
-      "datos_exportar[]" = "prov_sentencia",
-      "datos_exportar[]" = "prov_f_sentencia",
-      "datos_exportar[]" = "prov_magistrados",
-      "datos_exportar[]" = "prov_magistrado_otros",
-      "datos_exportar[]" = "prov_descriptores",
-      "datos_exportar[]" = "prov_sintesis",
-      "datos_exportar[]" = "prov_tema",
-      "datos_exportar[]" = "prov_tipo",
-      "datos_exportar[]" = "prov_proceso_terminos",
-      "datos_exportar[]" = "sala_seguimiento",
-      "datos_exportar[]" = "prov_expediente",
-      "datos_exportar[]" = "citaciones_total",
-      "datos_exportar[]" = "prov_f_public",
-      "datos_exportar[]" = "prov_autoridades",
-      "datos_exportar[]" = "prov_demandado",
-      "datos_exportar[]" = "prov_demandante",
-      "datos_exportar[]" = "prov_normas",
-      "datos_exportar[]" = "prov_seguimiento",
-      "datos_exportar[]" = "prov_resuelve",
-      "maxprov" = "10000"
-    ),
-    encode = "multipart",
+    verb = "GET",
+    url = "https://www.corteconstitucional.gov.co/relatoria/buscador_new/",
+    query = query,
     httr::user_agent(user_agent)
   )
 
   stopifnot(httr::status_code(output) == 200)
 
-  href <- rvest::read_html(output) |>
-    rvest::html_elements("table tr") |>
-    utils::tail(-1) |> ## remove header
-    purrr::map_chr(function(x) {
-      x |> ## Extract the first link of each row
-        rvest::html_elements(css = "a") |>
-        rvest::html_attr("href") |>
-        purrr::pluck(1)
-    })
+  raw_text <- httr::content(output, as = "text", encoding = "UTF-8")
 
-  df <- output |>
-    rvest::read_html() |>
-    rvest::html_table() |>
-    purrr::pluck(1) |>
-    janitor::clean_names() |>
-    dplyr::select(-"number")
+  ## The endpoint returns JSON only when the flexible search succeeds. When a
+  ## query yields no results, or is malformed (e.g. two quoted phrases in
+  ## `buscar_por`), the server responds instead with an HTML alert
+  ## ("No fue posible ejecutar búsquedas flexibles"). Treat any non-JSON
+  ## response as "no results" so batch/automated loops don't crash, but warn so
+  ## the caller can tell an empty result from a mistyped query.
+  if (!jsonlite::validate(raw_text)) {
+    warning(
+      "Sin resultados o consulta no válida para: '", text, "'. ",
+      "Use una sola frase entre comillas en `text`; para combinar frases use ",
+      "el buscador web con los conectores \"Y que contenga\"/\"O que contenga\".",
+      call. = FALSE
+    )
+    return(empty_search_result())
+  }
 
-  stopifnot(nrow(df) == length(href))
-  df$url <- href
+  parsed <- jsonlite::fromJSON(raw_text, simplifyVector = FALSE)
+
+  hits <- parsed$data$hits$hits
+
+  if (purrr::is_empty(hits)) {
+    return(empty_search_result())
+  }
+
+  ## Collapse any field (NULL, scalar, vector or list) into a single string.
+  ## The API returns some fields (e.g. prov_proceso_terminos, prov_magistrados)
+  ## sometimes as a scalar and sometimes as an array, so we normalise them all.
+  as_chr <- function(x) {
+    if (is.null(x) || length(x) == 0) return(NA_character_)
+    paste(unlist(x), collapse = "; ")
+  }
+
+  df <- purrr::map_dfr(hits, function(h) {
+    src <- h[["_source"]]
+    tibble::tibble(
+      sentencia = as_chr(src$prov_sentencia),
+      tipo = as_chr(src$prov_tipo),
+      tema = as_chr(src$prov_tema),
+      fecha_sentencia = as_chr(src$prov_f_sentencia),
+      fecha_publicacion = as_chr(src$prov_f_public),
+      expediente = as_chr(src$prov_expediente),
+      magistrado_ponente = as_chr(src$prov_magistrados),
+      magistrados_otros = as_chr(src$prov_magistrado_otros),
+      proceso = as_chr(src$prov_proceso_terminos),
+      sala = as_chr(src$sala_seguimiento),
+      sintesis = as_chr(src$prov_sintesis),
+      score = if (is.null(h[["_score"]])) NA_real_ else as.numeric(h[["_score"]]),
+      url = paste0(
+        "https://www.corteconstitucional.gov.co/relatoria/",
+        as_chr(src$rutahtml)
+      )
+    )
+  })
+
+  df$fecha_sentencia <- as.Date(df$fecha_sentencia)
+  df$fecha_publicacion <- as.Date(df$fecha_publicacion)
+  df <- df[order(-df$score), ]
+  rownames(df) <- NULL
+
   return(df)
 }
 
@@ -88,49 +150,32 @@ ccc_search <- function(text, date_start, date_end) {
 #'
 ccc_clean_dataset <- function(df) {
   df |>
-    ## keep subset of variables
+    ## keep subset of variables, renamed for consistency with the rest
+    ## of the package
     dplyr::select(
-      "id" = "providencia",
+      "id" = "sentencia",
       "date" = "fecha_sentencia",
       "file" = "expediente",
-      "mp" = "magistrado_s_ponentes",
-      "descriptors" = "tema_subtema",
-      "date_public" = "f_public",
+      "mp" = "magistrado_ponente",
+      "descriptors" = "tema",
+      "date_public" = "fecha_publicacion",
       "url"
     ) |>
-    ## turn characters into dates
-    dplyr::mutate(
-      date = as.Date(.data$date),
-      date_public = as.Date(.data$date_public)
-    ) |>
-    ## Add year
-    dplyr::mutate(year = as.integer(format(.data$date, "%Y"))) |>
     ## Remove white spaces
     dplyr::mutate(id = stringr::str_replace_all(.data$id, "[:space:]", "")) |>
-    ## Removes any character at the end that's NOT a number
-    dplyr::mutate(id = stringr::str_remove(.data$id, "[^\\d]+$")) |>
     ## Replaces, e.g., C-776/03 with C-776-03
     dplyr::mutate(id = stringr::str_replace_all(.data$id, "\\.|\\/", "-")) |>
+    ## Add year
+    dplyr::mutate(year = as.integer(format(.data$date, "%Y"))) |>
     ## Extract prefix
     dplyr::mutate(type = stringr::str_extract(.data$id, "^(C|SU|T|A)")) |>
-    ## Filter out "Autos"
     dplyr::mutate(type = factor(.data$type)) |>
     ## remove all spanish accents
     dplyr::mutate(dplyr::across(
       dplyr::where(is.character),
       \(x) stringi::stri_trans_general(x, "Latin-ASCII")
     )) |>
-    ## Clarify NAs
-    dplyr::mutate(dplyr::across(
-      dplyr::where(is.character),
-      \(x)
-        ifelse(
-          stringr::str_detect(x, "(s|S)in (i|I)nformacion"),
-          NA_character_,
-          x
-        )
-    )) |>
-    ## In case of duplicates, the following two lines keep the case  with the
+    ## In case of duplicates, the following two lines keep the case with the
     ## earliest date. A handful of cases were uploaded to the database twice
     ## on different dates.
     dplyr::arrange(.data$date) |>
@@ -138,15 +183,8 @@ ccc_clean_dataset <- function(df) {
     ## get mp into list-column
     dplyr::mutate(mp = tolower(.data$mp)) |>
     dplyr::mutate(mp = stringr::str_remove_all(.data$mp, "\\(conjuez\\)")) |>
-    dplyr::mutate(mp = stringr::str_split(.data$mp, "\r\n")) |>
+    dplyr::mutate(mp = stringr::str_split(.data$mp, "; ")) |>
     dplyr::mutate(mp = purrr::map(.data$mp, stringr::str_squish)) |>
-    ## get descriptors into list-column
-    dplyr::mutate(
-      descriptors = stringr::str_split(.data$descriptors, "\r\n")
-    ) |>
-    dplyr::mutate(
-      descriptors = purrr::map(.data$descriptors, stringr::str_squish)
-    ) |>
     dplyr::relocate(
       "id",
       "type",

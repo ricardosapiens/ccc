@@ -4,18 +4,28 @@
 \alias{ccc_search}
 \title{Buscador de Sentencias}
 \usage{
-ccc_search(text, date_start, date_end)
+ccc_search(text, date_start, date_end, maxprov = 1000, tipo = NULL)
 }
 \arguments{
-\item{text}{a text query}
+\item{text}{a text query. Use double quotes for exact phrases, e.g.
+'"acoso laboral"'}
 
 \item{date_start}{yyyy/mm/dd}
 
 \item{date_end}{yyyy/mm/dd}
+
+\item{maxprov}{maximum number of providencias to retrieve (default 1000)}
+
+\item{tipo}{optional, one of "tutela", "auto", "constitucionalidad" or
+"union" to filter by type of providencia. Defaults to NULL (no filter).}
 }
 \value{
-a data frame
+a data frame, sorted by relevance score (descending)
 }
 \description{
-Buscador de Sentencias
+Queries the Constitutional Court's jurisprudence search tool
+(buscador de jurisprudencia). Note: the Court relaunched this tool in
+2025 on a new Elasticsearch-backed JSON endpoint; this function targets
+that new endpoint (the old `result_export_excel.php` endpoint used in
+earlier versions of this package no longer exists).
 }
