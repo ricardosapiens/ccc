@@ -7,7 +7,7 @@
 extract_citations(texto)
 }
 \arguments{
-\item{texto}{el texto de una sentencia, tal y como viene de ccc_extraer_texto()}
+\item{texto}{el texto de una sentencia, tal y como viene de ccc_txt()}
 }
 \value{
 una lista de sentencias citadas (C, SU, o T) en el texto.

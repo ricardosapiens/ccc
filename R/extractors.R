@@ -1,6 +1,6 @@
 #' Extractor de sentencias citadas
 #'
-#' @param texto el texto de una sentencia, tal y como viene de ccc_extraer_texto()
+#' @param texto el texto de una sentencia, tal y como viene de ccc_txt()
 #'
 #' @return una lista de sentencias citadas (C, SU, o T) en el texto.
 #' @export
